@@ -8,11 +8,17 @@
 #
 # Produces build/wasm/bin/nvc{.js,.wasm}, runnable via Node:
 #   node build/wasm/bin/nvc -L build/wasm/lib -a foo.vhd -e foo -r
+#
+# NVC_WASM_THREADS=0 ./build.sh builds without Emscripten pthreads into
+# build/wasm-nothreads instead (nvc then runs single-threaded and the
+# module does not need SharedArrayBuffer).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 NVC="$ROOT/3rdparty/nvc"
 BUILD="$ROOT/build/wasm"
+THREADS="${NVC_WASM_THREADS:-1}"
+[ "$THREADS" = 0 ] && BUILD="$ROOT/build/wasm-nothreads"
 DEPS="$ROOT/build/wasm-deps"
 
 if ! command -v emcc >/dev/null 2>&1; then
@@ -53,6 +59,11 @@ cd "$NVC"
 mkdir -p "$BUILD"
 cd "$BUILD"
 if [ ! -f Makefile ]; then
+   if [ "$THREADS" = 0 ]; then
+      # Non-empty values make AX_PTHREAD accept Emscripten's pthread stubs
+      # instead of adding -pthread.
+      export PTHREAD_CFLAGS="-DNVC_WASM_NO_THREADS" PTHREAD_LIBS=" "
+   fi
    zlib_CFLAGS="-sUSE_ZLIB=1" zlib_LIBS="-sUSE_ZLIB=1" \
    libffi_CFLAGS="-I$DEPS/include"  libffi_LIBS="-L$DEPS/lib -lffi" \
    libzstd_CFLAGS="-I$DEPS/include" libzstd_LIBS="-L$DEPS/lib -lzstd" \
@@ -64,14 +75,19 @@ if [ ! -f Makefile ]; then
       LDFLAGS="-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=64MB -sMAXIMUM_MEMORY=2GB -sNODERAWFS=1 -sEXIT_RUNTIME=1"
 fi
 
-# 5. Build. -k so we still produce the stdlib units that DO work even if
-# the known-broken ones (STD.REFLECTION, IEEE.FIXED_PKG) crash the wasm
-# interpreter -- those are tracked nvc-wasm bugs, not blockers.
-# Run twice: with -j -k a stdlib unit can be skipped because its dep was
-# in-flight when a sibling fatal'd; the second pass picks it up.
+# 5. Build. The compiler itself is built in parallel; the standard
+# library must then be built serially: every library unit runs bin/nvc,
+# which serialises access to the work library with flock(), but under
+# NODERAWFS flock() is a no-op, so parallel runs corrupt the _index
+# files ("ZSTD decompress failed", "not a valid compressed data file").
+# Generated headers (BUILT_SOURCES) are not prerequisites of bin/nvc, so
+# name them explicitly.
 echo "[5/5] building nvc.wasm and standard library"
-emmake make -k -j"$(nproc)" || true
-emmake make -k -j"$(nproc)" || true
+BUILT_SOURCES=$(make -s -f Makefile \
+   -f <(printf 'print-built-sources:\n\t@echo $(BUILT_SOURCES)\n') \
+   print-built-sources)
+emmake make -j"$(nproc)" $BUILT_SOURCES bin/nvc
+emmake make -j1
 
 if [ -f bin/nvc.wasm ]; then
    echo
