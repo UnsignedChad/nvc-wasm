@@ -1,8 +1,9 @@
 # nvc-wasm
 
 A WebAssembly build of the [nvc](https://github.com/nickg/nvc) VHDL
-analyser/elaborator/simulator. Runs in Node.js today and in any modern
-browser with SharedArrayBuffer + cross-origin isolation.
+analyser/elaborator/simulator. Runs in Node.js today. The build links with
+`NODERAWFS`, so a browser build needs different Emscripten link flags (not
+provided here).
 
 ## Status
 
@@ -21,25 +22,39 @@ What works:
 
 - VHDL 1993 standard library (`std`, `ieee` including `std_logic_1164`,
   `numeric_bit`, `numeric_std`, `math_real`, the `vital_*` packages)
-- VHDL 2008 standard library, minus `IEEE.FIXED_PKG` (known crash; see Limitations)
+- VHDL 2008 standard library, including `IEEE.FIXED_PKG` and `IEEE.FLOAT_PKG`
+- VHDL 2019 standard library, including `STD.REFLECTION`; the `STD.ENV`
+  functions that use foreign C calls do not work (see below)
 - The bytecode interpreter path (`--disable-llvm`), which is the only viable
   execution model on wasm
-- Threading via Emscripten pthreads (SharedArrayBuffer)
+- Threading via Emscripten pthreads (SharedArrayBuffer), or a single-threaded
+  build with `NVC_WASM_THREADS=0 ./build.sh`
 - File I/O via `NODERAWFS=1` (the wasm module sees the host filesystem
   directly when run via Node)
 
 What doesn't:
 
-- VHDL 2019 `STD.REFLECTION` crashes the wasm interpreter mid-elaboration
-  (memory access out of bounds — an interpreter bug, not a fundamental
-  blocker)
-- `IEEE.FIXED_PKG` / `IEEE.FLOAT_PKG` (both std-2008 and std-2019) hit a
-  similar crash during the generic-package instantiation
 - Foreign C subprograms (VHPI, GHDL-style `--foreign`) are disabled —
   there's no `dlopen` on wasm. The C ABI required to call them would need
   to be replaced with statically-linked symbols at wasm link time.
+- Foreign calls that go through libffi abort with `nvc-wasm: ffi_call
+  invoked but FFI is disabled`. This affects the VHDL 2019 `STD.ENV`
+  directory, time and caller-path functions.
 - LLVM JIT and x86 JIT backends are both disabled; wasm cannot generate
   executable code at runtime.
+
+## Testing
+
+Both the default build and the single-threaded build (`NVC_WASM_THREADS=0`)
+were run under Node and compared with native nvc built from the same commit
+(`--disable-llvm`, interpreter only via `NVC_JIT_THRESHOLD=0`). The test
+set was the 963 upstream `test/regress` tests whose flags are limited to
+`normal`/`gold`/`fail`/`2008`/`2019`/`stop`. In both builds 956 give
+identical output and exit status. The other 7 are six VHDL 2019 tests that
+use foreign `STD.ENV` functions (`stdenv2`-`stdenv6`, `issue1381`) and
+`assert6`, which prints a pointer value. For the single-threaded build,
+waveform dumps (`--wave`, FST and VCD) were also compared on a few designs
+and match native output.
 
 ## Why the previous attempt concluded this was impossible
 
@@ -99,8 +114,8 @@ node build/wasm/bin/nvc --std=08 -L build/wasm/lib -a your.vhd -e top -r
 `build.sh` does five things, in order:
 
 1. **Applies `patches/nvc-wasm.patch`** to the pinned nvc submodule. The
-   patch is small (~40 lines net) and guards wasm-incompatible code with
-   `#ifdef __EMSCRIPTEN__`. Source files touched:
+   patch guards wasm-incompatible code with `#ifdef __EMSCRIPTEN__` and
+   fixes code that only works with 64-bit pointers. Source files touched:
    - `src/jit/jit-ffi.c` — stub dlopen/dlsym/dlclose for wasm
    - `src/jit/jit-code.c` — skip `__builtin___clear_cache` on wasm
    - `src/thread.c` — disable signal-based stop-the-world on wasm
@@ -111,7 +126,23 @@ node build/wasm/bin/nvc --std=08 -L build/wasm/lib -a your.vhd -e top -r
    - `src/rt/{assert,simpkg,standard,stdenv}.c` — fix UB in foreign symbol
      signatures (some declared 1-arg but called as 2-arg; works on x86,
      trapped by wasm's strict indirect-call type checking)
+   - `src/rt/{fileio,random,cover}.c`, `src/rt/stdenv.c` — the same
+     signature fix for the remaining INTERNAL functions
+   - `src/object.h` — copy callbacks are `void`, as the functions in
+     `inst.c` are (the bool/void mismatch trapped while instantiating
+     generic packages such as `IEEE.FIXED_PKG`)
+   - `src/jit/jit-priv.h`, `jit-ffi.h`, `jit-irgen.c`, `jit-layout.c` —
+     pointer-sized stores are 32 bits on wasm32, and pointer slots in uarray
+     headers, signal references and resolution records are 8 bytes to match
+     the C structures (`ffi_uarray_t`, `rt/ename.c`)
+   - `src/jit/*.c`, `src/rt/*.c`, `src/vhpi/vhpi-model.c` — store pointers
+     into `jit_scalar_t` through `.integer` so the upper 32 bits are zero
+   - `src/rt/model.c` — pass a pointer, not a `jit_scalar_t`, to the
+     variadic `jit_try_call` for resolution functions
+   - `lib/nvc/polyfill.vhd` — follow the `_polyfill_` rename in `symbols.txt`
    - `src/jit/Makemodule.am` — include the generated `wasm_symtab.c`
+
+   On 64-bit hosts the pointer-size changes have no effect.
 
 2. **Generates `src/jit/wasm_symtab.c`** from `src/symbols.txt`. This is a
    static `(name → function pointer)` lookup table that replaces
@@ -130,9 +161,9 @@ node build/wasm/bin/nvc --std=08 -L build/wasm/lib -a your.vhd -e top -r
    external-CC). Also pre-seeds a few `ac_cv_func_*=no` cache vars because
    autoconf's function probes give false positives under cross-compile.
 
-5. **Runs `emmake make -k`**. The `-k` lets the build continue past the
-   two known stdlib crash points (STD.REFLECTION, IEEE.FIXED_PKG) so we
-   still get all the working stdlib units.
+5. **Runs `emmake make`**: `bin/nvc` in parallel, then the standard
+   library with `-j1`. Under `NODERAWFS`, `flock()` does nothing, so
+   parallel library builds corrupt the work library `_index` files.
 
 ## Repository layout
 
