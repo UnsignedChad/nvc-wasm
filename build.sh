@@ -64,6 +64,9 @@ if [ ! -f Makefile ]; then
       # instead of adding -pthread.
       export PTHREAD_CFLAGS="-DNVC_WASM_NO_THREADS" PTHREAD_LIBS=" "
    fi
+   # The default 64 KB stack is too small for deeply recursive designs
+   # (e.g. nvc's regression test vests12 fails with "Maximum call stack
+   # size exceeded"); 4 MB is enough.
    zlib_CFLAGS="-sUSE_ZLIB=1" zlib_LIBS="-sUSE_ZLIB=1" \
    libffi_CFLAGS="-I$DEPS/include"  libffi_LIBS="-L$DEPS/lib -lffi" \
    libzstd_CFLAGS="-I$DEPS/include" libzstd_LIBS="-L$DEPS/lib -lzstd" \
@@ -72,7 +75,7 @@ if [ ! -f Makefile ]; then
       --disable-llvm --without-system-cc --disable-lto \
       --host=wasm32-unknown-emscripten \
       CFLAGS="-O2 -sUSE_ZLIB=1" \
-      LDFLAGS="-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=64MB -sMAXIMUM_MEMORY=2GB -sNODERAWFS=1 -sEXIT_RUNTIME=1"
+      LDFLAGS="-sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=64MB -sMAXIMUM_MEMORY=2GB -sSTACK_SIZE=4MB -sNODERAWFS=1 -sEXIT_RUNTIME=1"
 fi
 
 # 5. Build. The compiler itself is built in parallel; the standard
